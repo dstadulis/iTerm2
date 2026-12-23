@@ -916,4 +916,71 @@ final class iTermGlobalSearchResultTests: XCTestCase {
         reveal(result)
         XCTAssertEqual(hulls.rects, [])
     }
+
+    // MARK: - Global Search Close-Time Lifecycle Regressions
+
+    /// Closing the Find Globally panel must release retained search results, outline rows,
+    /// and ResilientCoordinates rather than keeping them registered against live sessions
+    /// after windowWillClose:.
+    func testClosingGlobalSearchWindowReleasesResultsAndCoordinates() throws {
+        let controllerClass = try XCTUnwrap(
+            NSClassFromString("iTermGlobalSearchWindowController") as? NSWindowController.Type
+        )
+        let controller = controllerClass.init()
+        let panelWindow = try XCTUnwrap(controller.window)
+        panelWindow.orderOut(nil)
+        defer {
+            panelWindow.orderOut(nil)
+            controller.close()
+        }
+
+        typealias AddResultsIMP = @convention(c) (AnyObject, Selector, NSArray, PTYSession?, Double) -> Void
+        let addSel = NSSelectorFromString("addResults:forSession:progress:")
+        let addImp = try XCTUnwrap(class_getMethodImplementation(controllerClass, addSel))
+        let addResults = unsafeBitCast(addImp, to: AddResultsIMP.self)
+
+        typealias CountIMP = @convention(c) (AnyObject, Selector, AnyObject?) -> Int
+        let countSel = NSSelectorFromString("focusReportingSearchFieldNumberOfResults:")
+        let countImp = try XCTUnwrap(class_getMethodImplementation(controllerClass, countSel))
+        let numberOfResults = unsafeBitCast(countImp, to: CountIMP.self)
+
+        weak var weakResult: iTermGlobalSearchResult?
+        weak var weakStart: ResilientCoordinate?
+        weak var weakEnd: ResilientCoordinate?
+
+        try autoreleasepool {
+            let start = try coordinate(0, 10)
+            let end = try coordinate(5, 10)
+            let result = try makeResult(start: start, end: end)
+            result.snippet = NSAttributedString(string: "line 10")
+            weakResult = result
+            weakStart = start
+            weakEnd = end
+
+            addResults(controller, addSel, [result] as NSArray, session, 0.5)
+            addResults(controller, addSel, [] as NSArray, nil, 1.0)
+        }
+
+        XCTAssertEqual(numberOfResults(controller, countSel, nil), 1, "Precondition: 1 result loaded")
+        XCTAssertNotNil(weakResult, "Precondition: result retained while window is open")
+        XCTAssertNotNil(weakStart, "Precondition: resilientStart retained while window is open")
+        XCTAssertNotNil(weakEnd, "Precondition: resilientEnd retained while window is open")
+
+        autoreleasepool {
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        XCTAssertEqual((controller.value(forKey: "_results") as? NSDictionary)?.count ?? 0, 0,
+                       "Closing Find Globally must clear _results")
+        XCTAssertEqual(numberOfResults(controller, countSel, nil), 0,
+                       "Closing Find Globally must clear retained results count")
+        XCTAssertNil(weakResult,
+                     "Closing Find Globally must release retained iTermGlobalSearchResult instances")
+        XCTAssertNil(weakStart,
+                     "Closing Find Globally must release retained ResilientCoordinate start instances")
+        XCTAssertNil(weakEnd,
+                     "Closing Find Globally must release retained ResilientCoordinate end instances")
+    }
 }
