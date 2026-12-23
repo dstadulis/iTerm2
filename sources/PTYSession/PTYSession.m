@@ -21259,25 +21259,22 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
                               reason:(iTermLinesShiftedReason)reason
                        replacedRange:(NSRange)replacedRange
                            converter:(VT100GridCoord (^)(VT100GridCoord))converter {
-    NSMutableDictionary *userInfo = [@{
-        iTermLinesShiftedNotification.absLineKey: @(absLine),
-        iTermLinesShiftedNotification.deltaKey: @(delta),
-        iTermLinesShiftedNotification.reasonKey: @(reason),
-        iTermLinesShiftedNotification.replacedRangeKey: [NSValue valueWithRange:replacedRange],
-        iTermLinesShiftedNotification.converterKey: [converter copy]
-    } mutableCopy];
-    if (mark) {
-        userInfo[iTermLinesShiftedNotification.markKey] = mark;
-    }
+    // Copy block to the heap. PTYSession.m is MRR, so block literals are stack
+    // blocks that must be copied before bridging to Swift `Any`.
+    VT100GridCoord (^copiedConverter)(VT100GridCoord) = [[converter copy] autorelease];
     // Post against the main-thread RC pool guid (VT100ScreenState). The
     // mutation-thread pool has its own linesShifted post site in
     // VT100ScreenMutableState.m that uses uniqueIdentifier. Matches the
-    // other three main-thread RC posts in this file (clearToEnd, resize,
-    // dealloc) — never fall back to self.guid, since no observer is
-    // registered against it after the two-pool refactor.
-    [[NSNotificationCenter defaultCenter] postNotificationName:iTermLinesShiftedNotification.name
-                                                        object:self.screen.immutableState.mainThreadPoolGuid
-                                                      userInfo:userInfo];
+    // other main-thread RC posts in this file (clearToEnd, resize) — never
+    // fall back to self.guid, since no observer is registered against it
+    // after the two-pool refactor.
+    [iTermRCLinesShiftedNotification postWithGuid:self.screen.immutableState.mainThreadPoolGuid
+                                          absLine:absLine
+                                            delta:(int32_t)delta
+                                             mark:mark
+                                           reason:reason
+                                    replacedRange:replacedRange
+                                        converter:copiedConverter];
 }
 
 - (void)screenStatPath:(NSString *)path

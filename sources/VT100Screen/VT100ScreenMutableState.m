@@ -6937,19 +6937,13 @@ ofCapturedOutput:(id<CapturedOutputReading>)capturedOutput
                 return;
             }
             id<iTermWidthSavingMark> mark = markProvider ? markProvider() : nil;
-            NSMutableDictionary *userInfo = [@{
-                iTermLinesShiftedNotification.absLineKey: @(capturedAbsLine),
-                iTermLinesShiftedNotification.deltaKey: @(capturedDelta),
-                iTermLinesShiftedNotification.reasonKey: @(capturedReason),
-                iTermLinesShiftedNotification.replacedRangeKey: [NSValue valueWithRange:capturedReplacedRange],
-                iTermLinesShiftedNotification.converterKey: capturedConverter
-            } mutableCopy];
-            if (mark) {
-                userInfo[iTermLinesShiftedNotification.markKey] = mark;
-            }
-            [[NSNotificationCenter defaultCenter] postNotificationName:iTermRCNotificationNames.linesShifted
-                                                                object:strongSelf.uniqueIdentifier
-                                                              userInfo:userInfo];
+            [iTermRCLinesShiftedNotification postWithGuid:strongSelf.uniqueIdentifier
+                                                  absLine:capturedAbsLine
+                                                    delta:capturedDelta
+                                                     mark:mark
+                                                   reason:capturedReason
+                                            replacedRange:capturedReplacedRange
+                                                converter:capturedConverter];
             // That moved resilient coordinates in the tree's marks, which the tree can't see.
             [strongSelf.mutableIntervalTree noteContentsChanged];
         };

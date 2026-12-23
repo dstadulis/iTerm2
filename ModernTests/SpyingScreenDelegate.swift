@@ -283,19 +283,16 @@ class SpyingScreenDelegate: FakeSession {
                                       replacedRange: NSRange,
                                       converter: @escaping (VT100GridCoord) -> VT100GridCoord) {
         guard let screen else { return }
-        var userInfo: [AnyHashable: Any] = [
-            LinesShiftedNotification.absLineKey: NSNumber(value: absLine),
-            LinesShiftedNotification.deltaKey: NSNumber(value: Int32(delta)),
-            LinesShiftedNotification.reasonKey: NSNumber(value: reason.rawValue),
-            LinesShiftedNotification.replacedRangeKey: NSValue(range: replacedRange),
-            LinesShiftedNotification.converterKey: converter,
-        ]
-        if let mark {
-            userInfo[LinesShiftedNotification.markKey] = mark
+        let block: @convention(block) (VT100GridCoord) -> VT100GridCoord = { coord in
+            converter(coord)
         }
-        NotificationCenter.default.post(
-            name: LinesShiftedNotification.name,
-            object: screen.immutableState.mainThreadPoolGuid,
-            userInfo: userInfo)
+        RCLinesShiftedNotification.post(
+            guid: screen.immutableState.mainThreadPoolGuid,
+            absLine: absLine,
+            delta: Int32(delta),
+            mark: mark,
+            reason: reason,
+            replacedRange: replacedRange,
+            converter: block)
     }
 }
