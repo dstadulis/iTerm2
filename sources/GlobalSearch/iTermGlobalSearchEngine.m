@@ -23,6 +23,7 @@
     NSMutableArray<id<iTermGlobalSearchEngineCursorProtocol>> *_cursors;
     NSUInteger _retiredLines;
     NSUInteger _expectedLines;
+    BOOL _stopped;
 }
 
 - (instancetype)initWithQuery:(NSString *)query
@@ -66,20 +67,48 @@
     return self;
 }
 
+- (void)dealloc {
+    [_timer invalidate];
+    _timer = nil;
+    for (id<iTermGlobalSearchEngineCursorProtocol> cursor in _cursors) {
+        [cursor cancel];
+    }
+    [_cursors removeAllObjects];
+}
+
 - (void)drain:(id<iTermGlobalSearchEngineCursorProtocol>)cursor {
+    if (_stopped) {
+        return;
+    }
     [cursor drainFully:^(NSArray<id<iTermGlobalSearchResultProtocol>> *results, NSUInteger retired) {
+        if (_stopped) {
+            return;
+        }
         _retiredLines += retired;
         self.handler(cursor.session, results, [self progressIncludingCursor:cursor]);
     }];
 }
 
 - (void)stop {
-    self.handler(nil, nil, 1);
+    if (_stopped) {
+        return;
+    }
+    _stopped = YES;
     [_timer invalidate];
     _timer = nil;
+    for (id<iTermGlobalSearchEngineCursorProtocol> cursor in _cursors) {
+        [cursor cancel];
+    }
+    [_cursors removeAllObjects];
+    if (self.handler) {
+        self.handler(nil, nil, 1);
+    }
 }
 
 - (void)searchMore:(NSTimer *)timer {
+    if (_stopped) {
+        return;
+    }
     id<iTermGlobalSearchEngineCursorProtocol> cursor = _cursors.firstObject;
     if (!cursor) {
         [self stop];
@@ -87,9 +116,16 @@
     }
     [_cursors removeObjectAtIndex:0];
     const BOOL more = [cursor consumeAvailable:^(NSArray<id<iTermGlobalSearchResultProtocol>> *results, NSUInteger retired) {
+        if (_stopped) {
+            return;
+        }
         _retiredLines += retired;
         self.handler(cursor.session, results, [self progressIncludingCursor:cursor]);
     }];
+    if (_stopped) {
+        [cursor cancel];
+        return;
+    }
     if (more) {
         [_cursors addObject:cursor];
         return;
@@ -105,6 +141,9 @@
 }
 
 - (double)progressIncludingCursor:(id<iTermGlobalSearchEngineCursorProtocol>)additionalCursor {
+    if (_expectedLines == 0) {
+        return 1.0;
+    }
     double done = _retiredLines;
 
     for (id<iTermGlobalSearchEngineCursorProtocol> cursor in [_cursors arrayByAddingObject:additionalCursor]) {

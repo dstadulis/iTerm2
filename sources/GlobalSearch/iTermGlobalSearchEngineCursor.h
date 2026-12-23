@@ -26,6 +26,7 @@ typedef NS_ENUM(NSUInteger, iTermGlobalSearchEngineCursorPass) {
 - (PTYSession *)session;
 - (id<iTermGlobalSearchEngineCursorProtocol> _Nullable)instanceForNextPass;
 - (long long)approximateLinesSearched;
+- (void)cancel;
 @end
 
 @interface iTermGlobalSearchEngineCursor: NSObject<iTermGlobalSearchEngineCursorProtocol>
@@ -36,7 +37,7 @@ typedef NS_ENUM(NSUInteger, iTermGlobalSearchEngineCursorPass) {
 @property (nonatomic) iTermFindMode mode;
 @property (nonatomic) BOOL currentScreenIsAlternate;
 @property (nonatomic, readonly) long long expectedLines;
-@property (nonatomic, copy) void (^willPause)(iTermGlobalSearchEngineCursor *);
+@property (nonatomic, copy, nullable) void (^willPause)(iTermGlobalSearchEngineCursor *);
 
 - (instancetype)initWithQuery:(NSString *)query
                          mode:(iTermFindMode)mode

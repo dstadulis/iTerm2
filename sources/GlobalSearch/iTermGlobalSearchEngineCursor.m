@@ -272,6 +272,11 @@ typedef struct iTermGlobalSearchEngineCursorSearchOutput {
     return self.searchEngine.progress * self.session.screen.numberOfLines;
 }
 
+- (void)cancel {
+    self.willPause = nil;
+    [self.searchEngine cancel];
+}
+
 #pragma mark - iTermSearchEngineDelegate
 
 // If this is a performance problem it can be removed.
@@ -431,6 +436,12 @@ typedef struct iTermGlobalSearchEngineCursorSearchOutput {
     return _searchComplete ? _totalFoldLines : 0;
 }
 
+- (void)cancel {
+    [_engine cancel];
+    [_pendingResults removeAllObjects];
+    _searchComplete = YES;
+}
+
 @end
 
 @implementation iTermGlobalSearchEngineBrowserCursor {
@@ -478,6 +489,11 @@ typedef struct iTermGlobalSearchEngineCursorSearchOutput {
 
 - (long long)approximateLinesSearched {
     return _done ? 0 : 1000;
+}
+
+- (void)cancel {
+    _done = YES;
+    _stream = nil;
 }
 
 - (NSAttributedString *)snippetForResult:(iTermBrowserFindResult *)result {

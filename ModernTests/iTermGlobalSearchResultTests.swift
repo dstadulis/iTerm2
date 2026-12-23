@@ -983,4 +983,107 @@ final class iTermGlobalSearchResultTests: XCTestCase {
         XCTAssertNil(weakEnd,
                      "Closing Find Globally must release retained ResilientCoordinate end instances")
     }
+
+    private func makeMatchingSession(lineCount: Int, linePrefix: String) throws -> RecordingSession {
+        let s = try XCTUnwrap(RecordingSession(synthetic: false))
+        let sc = s.screen
+        sc.delegate = s
+        sc.performBlock(joinedThreads: { _, mutableState, _ in
+            mutableState.terminalEnabled = true
+            mutableState.terminal?.termType = "xterm"
+            sc.destructivelySetScreenWidth(80, height: 24, mutableState: mutableState)
+            mutableState.maxScrollbackLines = UInt32(max(1000, lineCount + 100))
+            for i in 0..<lineCount {
+                mutableState.appendString(atCursor: "\(linePrefix) \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+        })
+        return s
+    }
+
+    func testGlobalSearchEngineStopIsIdempotentAndCancelsFurtherDelivery() throws {
+        let s = try makeMatchingSession(lineCount: 200, linePrefix: "stopneedle")
+        let engineClass: AnyClass = try XCTUnwrap(NSClassFromString("iTermGlobalSearchEngine"))
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithQuery:sessions:mode:handler:")
+        typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitIMP = @convention(c) (
+            Unmanaged<AnyObject>,
+            Selector,
+            NSString,
+            NSArray,
+            iTermFindMode,
+            @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
+        ) -> Unmanaged<AnyObject>
+
+        let allocFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel)),
+                                    to: AllocIMP.self)
+        let initFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(engineClass, initSel)),
+                                   to: InitIMP.self)
+
+        var completionCount = 0
+        var deliveredAfterStop = 0
+        var stopped = false
+        let handler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, _ in
+            if sess == nil {
+                completionCount += 1
+                return
+            }
+            if stopped, let results, results.count > 0 {
+                deliveredAfterStop += results.count
+            }
+        }
+
+        let engine: AnyObject = initFn(allocFn(engineClass, allocSel),
+                                       initSel,
+                                       "stopneedle" as NSString,
+                                       [s] as NSArray,
+                                       .caseInsensitiveSubstring,
+                                       handler).takeRetainedValue()
+
+        stopped = true
+        _ = engine.perform(NSSelectorFromString("stop"))
+        _ = engine.perform(NSSelectorFromString("stop"))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(completionCount, 1, "stop must deliver the completion callback exactly once")
+        XCTAssertEqual(deliveredAfterStop, 0, "stop must cancel cursors and deliver zero further results")
+    }
+
+    func testActivateReSearchesAfterCloseButNotWhileAlreadyOpen() throws {
+        let controllerClass = try XCTUnwrap(
+            NSClassFromString("iTermGlobalSearchWindowController") as? NSWindowController.Type
+        )
+        let controller = controllerClass.init()
+        let panelWindow = try XCTUnwrap(controller.window)
+        panelWindow.orderOut(nil)
+        defer {
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+            panelWindow.orderOut(nil)
+            controller.close()
+        }
+
+        let searchField = try XCTUnwrap(controller.value(forKey: "_searchField") as? NSSearchField)
+        searchField.stringValue = "reopenquery"
+
+        // Simulate explicit window close: stops and releases engine while preserving query text.
+        let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+        _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+        XCTAssertNil(controller.value(forKey: "_engine"), "Engine must be nil after windowWillClose:")
+        XCTAssertEqual(searchField.stringValue, "reopenquery", "Closing Find Globally must preserve query text")
+
+        // Reopening via activate must start a fresh search for the retained query.
+        _ = controller.perform(NSSelectorFromString("activate"))
+        panelWindow.orderOut(nil)
+        let engineAfterReopen = controller.value(forKey: "_engine") as AnyObject?
+        XCTAssertNotNil(engineAfterReopen, "Reopening after close with a retained query must restart search")
+
+        // Activating again while already open must preserve the active engine and results.
+        _ = controller.perform(NSSelectorFromString("activate"))
+        panelWindow.orderOut(nil)
+        let engineAfterSecondActivate = controller.value(forKey: "_engine") as AnyObject?
+        XCTAssertTrue(engineAfterSecondActivate === engineAfterReopen,
+                      "Activating an already-open Global Search panel must preserve existing search state")
+    }
 }

@@ -44,6 +44,7 @@
     // Fades out the progress indicator.
     NSTimer *_animationTimer;
     NSMutableDictionary<NSString *, NSNumber *> *_state;
+    BOOL _clearedOnClose;
 }
 
 - (instancetype)init {
@@ -75,11 +76,31 @@
     }];
 }
 
+- (void)clearResultsAndStopEngine {
+    [_engine stop];
+    _engine = nil;
+    // Invalidate _animationTimer after stopping _engine so the stop callback's
+    // progress=1 update cannot leave a fade timer running on a closed window.
+    [_animationTimer invalidate];
+    _animationTimer = nil;
+    iTermSearchFieldCell *cell = [iTermSearchFieldCell castFrom:_searchField.cell];
+    [cell setFraction:0];
+    _results = nil;
+    [_outlineView reloadData];
+    [_searchField setNeedsDisplay:YES];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     [self restoreAlternateScreensWithAnnouncement:YES];
+    [self clearResultsAndStopEngine];
+    _clearedOnClose = YES;
 }
 
 - (void)dealloc {
+    [_engine stop];
+    _engine = nil;
+    [_animationTimer invalidate];
+    _animationTimer = nil;
     [self restoreAlternateScreensWithAnnouncement:YES];
 }
 
@@ -264,6 +285,12 @@ static double EuclideanDistance(NSPoint p1, NSPoint p2) {
     DLog(@"Global search appearance set to %@", self.window.appearance.name);
     [self.window makeKeyAndOrderFront:nil];
     [_searchField.window makeFirstResponder:_searchField];
+    if (_clearedOnClose) {
+        _clearedOnClose = NO;
+        if (_searchField.stringValue.length > 0) {
+            [self search:nil];
+        }
+    }
 }
 
 - (IBAction)closeCurrentSession:(id)sender {
@@ -296,7 +323,9 @@ static double EuclideanDistance(NSPoint p1, NSPoint p2) {
 }
 
 - (IBAction)search:(id)sender {
+    _clearedOnClose = NO;
     [_engine stop];
+    _engine = nil;
     _results = [NSMutableDictionary dictionary];
     [self setFraction:0];
     [_outlineView reloadData];
