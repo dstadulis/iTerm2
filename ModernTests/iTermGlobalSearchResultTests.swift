@@ -980,31 +980,181 @@ final class iTermGlobalSearchResultTests: XCTestCase {
                      "Closing Find Globally must release retained ResilientCoordinate start instances")
         XCTAssertNil(weakEnd,
                      "Closing Find Globally must release retained ResilientCoordinate end instances")
+        XCTAssertEqual(ResilientCoordinateRegistry.shared.observerCount(forGuid: session.screen.immutableState.mainThreadPoolGuid), 0,
+                       "Closing Find Globally must unregister all ResilientCoordinates from the registry")
+    }
+
+    private func makeMatchingSession(lineCount: Int, linePrefix: String) throws -> RecordingSession {
+        let s = try XCTUnwrap(RecordingSession(synthetic: false))
+        let sc = s.screen
+        sc.delegate = s
+        sc.performBlock(joinedThreads: { _, mutableState, _ in
+            mutableState.terminalEnabled = true
+            mutableState.terminal?.termType = "xterm"
+            sc.destructivelySetScreenWidth(80, height: 24, mutableState: mutableState)
+            mutableState.maxScrollbackLines = UInt32(max(1000, lineCount + 100))
+            for i in 0..<lineCount {
+                mutableState.appendString(atCursor: "\(linePrefix) \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+        })
+        return s
+    }
+
+    private func runGlobalSearchEngine(query: String,
+                                       sessions: [PTYSession],
+                                       maxPerSession: UInt? = nil,
+                                       maxTotal: UInt? = nil) throws -> (totalMatches: Int,
+                                                                         perSessionMatches: [String: Int],
+                                                                         items: [iTermGlobalSearchResultProtocol],
+                                                                         didTruncate: Bool,
+                                                                         engine: AnyObject) {
+        let engineClass: AnyClass = try XCTUnwrap(NSClassFromString("iTermGlobalSearchEngine"))
+        let allocSel = NSSelectorFromString("alloc")
+        typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        let allocImp = try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel))
+        let allocFn = unsafeBitCast(allocImp, to: AllocIMP.self)
+
+        var totalMatches = 0
+        var perSessionMatches = [String: Int]()
+        var collectedItems = [iTermGlobalSearchResultProtocol]()
+        var finished = false
+        let handler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, _ in
+            guard let sess else {
+                finished = true
+                return
+            }
+            guard let results else { return }
+            var batchMatches = 0
+            for item in results {
+                if let protoItem = item as? iTermGlobalSearchResultProtocol {
+                    collectedItems.append(protoItem)
+                }
+                if let group = item as? iTermGlobalSearchFoldGroup {
+                    batchMatches += group.results.count
+                } else {
+                    batchMatches += 1
+                }
+            }
+            totalMatches += batchMatches
+            perSessionMatches[sess.guid, default: 0] += batchMatches
+        }
+
+        let engine: AnyObject
+        if let maxPerSession, let maxTotal {
+            let initSel = NSSelectorFromString("initWithQuery:sessions:mode:maxResultsPerSession:maxTotalResults:handler:")
+            typealias InitBoundedIMP = @convention(c) (
+                Unmanaged<AnyObject>,
+                Selector,
+                NSString,
+                NSArray,
+                iTermFindMode,
+                UInt,
+                UInt,
+                @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
+            ) -> Unmanaged<AnyObject>
+            let initImp = try XCTUnwrap(class_getMethodImplementation(engineClass, initSel))
+            let initFn = unsafeBitCast(initImp, to: InitBoundedIMP.self)
+            engine = initFn(allocFn(engineClass, allocSel),
+                            initSel,
+                            query as NSString,
+                            sessions as NSArray,
+                            .caseInsensitiveSubstring,
+                            maxPerSession,
+                            maxTotal,
+                            handler).takeRetainedValue()
+        } else {
+            let initSel = NSSelectorFromString("initWithQuery:sessions:mode:handler:")
+            typealias InitDefaultIMP = @convention(c) (
+                Unmanaged<AnyObject>,
+                Selector,
+                NSString,
+                NSArray,
+                iTermFindMode,
+                @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
+            ) -> Unmanaged<AnyObject>
+            let initImp = try XCTUnwrap(class_getMethodImplementation(engineClass, initSel))
+            let initFn = unsafeBitCast(initImp, to: InitDefaultIMP.self)
+            engine = initFn(allocFn(engineClass, allocSel),
+                            initSel,
+                            query as NSString,
+                            sessions as NSArray,
+                            .caseInsensitiveSubstring,
+                            handler).takeRetainedValue()
+        }
+
+        let deadline = Date(timeIntervalSinceNow: 10.0)
+        while !finished && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(finished, "Global search engine should finish within timeout")
+
+        typealias BoolGetterIMP = @convention(c) (AnyObject, Selector) -> ObjCBool
+        let truncSel = NSSelectorFromString("didTruncateResults")
+        let truncImp = try XCTUnwrap(class_getMethodImplementation(engineClass, truncSel))
+        let didTruncate = unsafeBitCast(truncImp, to: BoolGetterIMP.self)(engine, truncSel).boolValue
+
+        return (totalMatches, perSessionMatches, collectedItems, didTruncate, engine)
     }
 
     /// A broad Global Search query against a high-match session must bound accumulated
     /// per-session results rather than creating unbounded results and ResilientCoordinates.
     func testGlobalSearchEngineCapsPerSessionResults() throws {
-        let largeSession = try XCTUnwrap(RecordingSession(synthetic: false))
-        let largeScreen = largeSession.screen
-        largeScreen.delegate = largeSession
-        largeScreen.performBlock(joinedThreads: { _, mutableState, _ in
-            mutableState.terminalEnabled = true
-            mutableState.terminal?.termType = "xterm"
-            largeScreen.destructivelySetScreenWidth(80, height: 24, mutableState: mutableState)
-            mutableState.maxScrollbackLines = 3000
-            for i in 0..<1500 {
-                mutableState.appendString(atCursor: "needle line \(i)")
-                mutableState.appendCarriageReturnLineFeed()
-            }
-        })
+        let largeSession = try makeMatchingSession(lineCount: 1500, linePrefix: "needle line")
+        let run = try runGlobalSearchEngine(query: "needle", sessions: [largeSession])
+        defer { _ = run.engine.perform(NSSelectorFromString("stop")) }
 
+        XCTAssertGreaterThan(run.totalMatches, 0, "Precondition: query must find matches")
+        XCTAssertLessThanOrEqual(run.totalMatches, 1000,
+                                 "Global search must cap per-session results (got \(run.totalMatches) matches for 1500 matching lines)")
+        XCTAssertTrue(run.didTruncate, "High-match session exceeding default cap must report truncation")
+    }
+
+    func testGlobalSearchEngineCapsTotalResultsAcrossMultipleSessions() throws {
+        let s1 = try makeMatchingSession(lineCount: 30, linePrefix: "needle")
+        let s2 = try makeMatchingSession(lineCount: 30, linePrefix: "needle")
+        let s3 = try makeMatchingSession(lineCount: 30, linePrefix: "needle")
+
+        let run = try runGlobalSearchEngine(query: "needle",
+                                            sessions: [s1, s2, s3],
+                                            maxPerSession: 20,
+                                            maxTotal: 25)
+        defer { _ = run.engine.perform(NSSelectorFromString("stop")) }
+
+        XCTAssertEqual(run.totalMatches, 25)
+        XCTAssertTrue(run.didTruncate)
+        for (_, count) in run.perSessionMatches {
+            XCTAssertLessThanOrEqual(count, 20)
+        }
+    }
+
+    func testGlobalSearchEngineExactLimitDoesNotFalselyReportTruncation() throws {
+        let s = try makeMatchingSession(lineCount: 10, linePrefix: "exactneedle")
+
+        let exact = try runGlobalSearchEngine(query: "exactneedle",
+                                              sessions: [s],
+                                              maxPerSession: 10,
+                                              maxTotal: 100)
+        defer { _ = exact.engine.perform(NSSelectorFromString("stop")) }
+        XCTAssertEqual(exact.totalMatches, 10)
+        XCTAssertFalse(exact.didTruncate, "Exact match count equal to limit must not falsely flag truncation")
+
+        let capped = try runGlobalSearchEngine(query: "exactneedle",
+                                               sessions: [s],
+                                               maxPerSession: 9,
+                                               maxTotal: 100)
+        defer { _ = capped.engine.perform(NSSelectorFromString("stop")) }
+        XCTAssertEqual(capped.totalMatches, 9)
+        XCTAssertTrue(capped.didTruncate, "Exceeding per-session cap by 1 must flag truncation")
+    }
+
+    func testGlobalSearchEngineStopIsIdempotentAndCancelsFurtherDelivery() throws {
+        let s = try makeMatchingSession(lineCount: 200, linePrefix: "stopneedle")
         let engineClass: AnyClass = try XCTUnwrap(NSClassFromString("iTermGlobalSearchEngine"))
         let allocSel = NSSelectorFromString("alloc")
         let initSel = NSSelectorFromString("initWithQuery:sessions:mode:handler:")
-
         typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
-        typealias InitEngineIMP = @convention(c) (
+        typealias InitIMP = @convention(c) (
             Unmanaged<AnyObject>,
             Selector,
             NSString,
@@ -1013,43 +1163,265 @@ final class iTermGlobalSearchResultTests: XCTestCase {
             @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
         ) -> Unmanaged<AnyObject>
 
-        let allocImp = try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel))
-        let allocFn = unsafeBitCast(allocImp, to: AllocIMP.self)
-        let initImp = try XCTUnwrap(class_getMethodImplementation(engineClass, initSel))
-        let initFn = unsafeBitCast(initImp, to: InitEngineIMP.self)
+        let allocFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel)),
+                                    to: AllocIMP.self)
+        let initFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(engineClass, initSel)),
+                                   to: InitIMP.self)
 
-        var totalMatches = 0
-        var finished = false
+        var completionCount = 0
+        var deliveredAfterStop = 0
+        var stopped = false
         let handler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, _ in
             if sess == nil {
-                finished = true
+                completionCount += 1
                 return
             }
-            if let results {
-                totalMatches += results.count
+            if stopped, let results, results.count > 0 {
+                deliveredAfterStop += results.count
             }
         }
 
-        let engine: AnyObject = initFn(
-            allocFn(engineClass, allocSel),
-            initSel,
-            "needle" as NSString,
-            [largeSession] as NSArray,
-            .caseInsensitiveSubstring,
-            handler
-        ).takeRetainedValue()
+        let engine: AnyObject = initFn(allocFn(engineClass, allocSel),
+                                       initSel,
+                                       "stopneedle" as NSString,
+                                       [s] as NSArray,
+                                       .caseInsensitiveSubstring,
+                                       handler).takeRetainedValue()
+
+        stopped = true
+        _ = engine.perform(NSSelectorFromString("stop"))
+        _ = engine.perform(NSSelectorFromString("stop"))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(completionCount, 1, "stop must deliver completion handler exactly once")
+        XCTAssertEqual(deliveredAfterStop, 0, "stop must cancel cursors and deliver zero further results")
+    }
+
+    func testGlobalSearchEngineCapsFoldGroupMatches() throws {
+        let s = try XCTUnwrap(RecordingSession(synthetic: false))
+        let sc = s.screen
+        sc.delegate = s
+        sc.performBlock(joinedThreads: { _, mutableState, _ in
+            mutableState.terminalEnabled = true
+            mutableState.terminal?.termType = "xterm"
+            sc.destructivelySetScreenWidth(80, height: 24, mutableState: mutableState)
+            mutableState.maxScrollbackLines = 1000
+            for i in 0..<3 {
+                mutableState.appendString(atCursor: "header \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+            for i in 0..<14 {
+                mutableState.appendString(atCursor: "foldneedle \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+            for i in 0..<2 {
+                mutableState.appendString(atCursor: "footer \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+        })
+        // Fold lines 2..17 (keeping header 2 as the fold prompt line) so all 14 matches come
+        // exclusively through iTermGlobalSearchFoldGroup.
+        sc.foldAbsLineRange(NSRange(location: 2, length: 15))
+        sc.waitForQueuedTokensForTesting()
+
+        let run = try runGlobalSearchEngine(query: "foldneedle",
+                                            sessions: [s],
+                                            maxPerSession: 5,
+                                            maxTotal: 10)
+        defer { _ = run.engine.perform(NSSelectorFromString("stop")) }
+
+        XCTAssertEqual(run.totalMatches, 5, "Fold group matches must count individually toward per-session cap")
+        XCTAssertTrue(run.didTruncate)
+        let groups = run.items.compactMap { $0 as? iTermGlobalSearchFoldGroup }
+        XCTAssertEqual(groups.count, 1)
+        let trimmedGroup = try XCTUnwrap(groups.first)
+        XCTAssertEqual(trimmedGroup.results.count, 5)
+        let snippetText = try XCTUnwrap(trimmedGroup.snippet?.string)
+        XCTAssertTrue(snippetText.contains("(\(trimmedGroup.results.count) matches)"),
+                      "Trimmed fold group snippet should reflect trimmed count 5, got: \(snippetText)")
+        XCTAssertFalse(snippetText.contains("14"),
+                       "Trimmed fold group snippet must not retain stale untrimmed count 14, got: \(snippetText)")
+    }
+
+    func testWindowControllerAnnotatesTruncatedSessionHeadersOnZeroResultProbeAndTotalCap() throws {
+        let controllerClass = try XCTUnwrap(
+            NSClassFromString("iTermGlobalSearchWindowController") as? NSWindowController.Type
+        )
+        let controller = controllerClass.init()
+        let panelWindow = try XCTUnwrap(controller.window)
+        panelWindow.orderOut(nil)
         defer {
-            _ = engine.perform(NSSelectorFromString("stop"))
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+            panelWindow.orderOut(nil)
+            controller.close()
         }
 
-        let deadline = Date(timeIntervalSinceNow: 10.0)
-        while !finished && Date() < deadline {
+        let outlineView = try XCTUnwrap(controller.value(forKey: "_outlineView") as? NSOutlineView)
+        let delegate = try XCTUnwrap(controller as? NSOutlineViewDelegate)
+
+        typealias AddResultsIMP = @convention(c) (AnyObject, Selector, NSArray?, PTYSession?, Double) -> Void
+        let addSel = NSSelectorFromString("addResults:forSession:progress:")
+        let addResults = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(controllerClass, addSel)),
+                                       to: AddResultsIMP.self)
+
+        let engineClass: AnyClass = try XCTUnwrap(NSClassFromString("iTermGlobalSearchEngine"))
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithQuery:sessions:mode:maxResultsPerSession:maxTotalResults:handler:")
+        typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitBoundedIMP = @convention(c) (
+            Unmanaged<AnyObject>,
+            Selector,
+            NSString,
+            NSArray,
+            iTermFindMode,
+            UInt,
+            UInt,
+            @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
+        ) -> Unmanaged<AnyObject>
+        let allocFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel)),
+                                    to: AllocIMP.self)
+        let initFn = unsafeBitCast(try XCTUnwrap(class_getMethodImplementation(engineClass, initSel)),
+                                   to: InitBoundedIMP.self)
+
+        func runWiredSearch(query: String,
+                            sessions: [PTYSession],
+                            maxPerSession: UInt,
+                            maxTotal: UInt) throws -> [String: Int] {
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+
+            var finished = false
+            var countsByGUID = [String: Int]()
+            let handler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, progress in
+                addResults(controller, addSel, results, sess, progress)
+                if let sess, let results {
+                    countsByGUID[sess.guid, default: 0] += results.count
+                }
+                if sess == nil {
+                    finished = true
+                }
+            }
+            let engine: AnyObject = initFn(allocFn(engineClass, allocSel),
+                                           initSel,
+                                           query as NSString,
+                                           sessions as NSArray,
+                                           .caseInsensitiveSubstring,
+                                           maxPerSession,
+                                           maxTotal,
+                                           handler).takeRetainedValue()
+            controller.setValue(engine, forKey: "_engine")
+            let deadline = Date(timeIntervalSinceNow: 10.0)
+            while !finished && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            XCTAssertTrue(finished, "Wired global search should complete within timeout")
+            return countsByGUID
+        }
+
+        func sessionHeaderTitle(for guid: String) throws -> String {
+            let view = try XCTUnwrap(
+                delegate.outlineView?(outlineView, viewFor: nil, item: guid as NSString) as? NSTableCellView
+            )
+            return try XCTUnwrap(view.textField?.stringValue)
+        }
+
+        // Path (a): Exact batch fill (128) followed by a one-past-limit check delivering an empty
+        // trimmed batch (toDeliver.count == 0, batchTruncated == YES) must annotate the session header.
+        let probeSession = try makeMatchingSession(lineCount: 135, linePrefix: "probened")
+        let probeCounts = try runWiredSearch(query: "probened", sessions: [probeSession], maxPerSession: 128, maxTotal: 1000)
+        XCTAssertEqual(probeCounts[probeSession.guid], 128)
+        let probeHeader = try sessionHeaderTitle(for: probeSession.guid)
+        XCTAssertTrue(probeHeader.contains("showing first 128 matches"),
+                      "Truncation detected by the one-past-limit batch must annotate session header, got: \(probeHeader)")
+
+        // Path (c): Multi-session maxTotalResults reached on one session while another session
+        // already displayed in _results still has an unfinished cursor in _cursors must
+        // synchronize and annotate both session headers when the engine stops (handler(nil, nil, 1)).
+        let sessionA = try makeMatchingSession(lineCount: 200, linePrefix: "totned")
+        let sessionB = try makeMatchingSession(lineCount: 200, linePrefix: "totned")
+        let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+        _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+
+        // Pre-seed one result for each session (neither truncated yet) so whichever session
+        // reaches maxTotal=5 first during incremental search, the other session is guaranteed
+        // to already be in _results and still have an unfinished cursor in _cursors when
+        // [self stop] runs syncAllTruncatedSessions.
+        let seedA = iTermGlobalSearchResult()
+        seedA.session = sessionA
+        seedA.snippet = NSAttributedString(string: "seed A")
+        let seedB = iTermGlobalSearchResult()
+        seedB.session = sessionB
+        seedB.snippet = NSAttributedString(string: "seed B")
+        addResults(controller, addSel, [seedA] as NSArray, sessionA, 0.1)
+        addResults(controller, addSel, [seedB] as NSArray, sessionB, 0.2)
+        XCTAssertFalse(try sessionHeaderTitle(for: sessionA.guid).contains("showing first"))
+        XCTAssertFalse(try sessionHeaderTitle(for: sessionB.guid).contains("showing first"))
+
+        var totalFinished = false
+        let totalHandler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, progress in
+            addResults(controller, addSel, results, sess, progress)
+            if sess == nil {
+                totalFinished = true
+            }
+        }
+        let totalEngine: AnyObject = initFn(allocFn(engineClass, allocSel),
+                                            initSel,
+                                            "totned" as NSString,
+                                            [sessionA, sessionB] as NSArray,
+                                            .caseInsensitiveSubstring,
+                                            200,
+                                            5,
+                                            totalHandler).takeRetainedValue()
+        controller.setValue(totalEngine, forKey: "_engine")
+        let totalDeadline = Date(timeIntervalSinceNow: 10.0)
+        while !totalFinished && Date() < totalDeadline {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
         }
+        XCTAssertTrue(totalFinished, "Multi-session maxTotalResults search should finish within timeout")
 
-        XCTAssertTrue(finished, "Global search engine should finish within timeout")
-        XCTAssertGreaterThan(totalMatches, 0, "Precondition: query must find matches")
-        XCTAssertLessThanOrEqual(totalMatches, 1000,
-                                 "Global search must cap per-session results (got \(totalMatches) matches for 1500 matching lines)")
+        let headerA = try sessionHeaderTitle(for: sessionA.guid)
+        let headerB = try sessionHeaderTitle(for: sessionB.guid)
+        XCTAssertTrue(headerA.contains("showing first "),
+                      "Multi-session maxTotalResults stop must annotate session A header, got: \(headerA)")
+        XCTAssertTrue(headerB.contains("showing first "),
+                      "Multi-session maxTotalResults stop must annotate session B header, got: \(headerB)")
+    }
+
+    func testActivateReSearchesAfterCloseButNotWhileAlreadyOpen() throws {
+        let controllerClass = try XCTUnwrap(
+            NSClassFromString("iTermGlobalSearchWindowController") as? NSWindowController.Type
+        )
+        let controller = controllerClass.init()
+        let panelWindow = try XCTUnwrap(controller.window)
+        panelWindow.orderOut(nil)
+        defer {
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+            panelWindow.orderOut(nil)
+            controller.close()
+        }
+
+        let searchField = try XCTUnwrap(controller.value(forKey: "_searchField") as? NSSearchField)
+        searchField.stringValue = "reopenquery"
+
+        // Simulate explicit window close: clears engine and marks controller for refresh on reopen.
+        let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+        _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+        XCTAssertNil(controller.value(forKey: "_engine"), "Engine must be nil after windowWillClose:")
+        XCTAssertEqual(searchField.stringValue, "reopenquery", "Closing Find Globally must preserve query text")
+
+        // Reopening via activate must start a fresh search for the retained query.
+        _ = controller.perform(NSSelectorFromString("activate"))
+        panelWindow.orderOut(nil)
+        let engineAfterReopen = controller.value(forKey: "_engine") as AnyObject?
+        XCTAssertNotNil(engineAfterReopen, "Reopening after close with a retained query must restart search")
+
+        // Activating again while already open must NOT replace the active engine or discard results.
+        _ = controller.perform(NSSelectorFromString("activate"))
+        panelWindow.orderOut(nil)
+        let engineAfterSecondActivate = controller.value(forKey: "_engine") as AnyObject?
+        XCTAssertTrue(engineAfterSecondActivate === engineAfterReopen,
+                      "Activating an already-open Global Search panel must preserve existing search state")
     }
 }

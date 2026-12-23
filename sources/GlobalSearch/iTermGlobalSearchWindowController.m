@@ -44,12 +44,15 @@
     // Fades out the progress indicator.
     NSTimer *_animationTimer;
     NSMutableDictionary<NSString *, NSNumber *> *_state;
+    NSMutableSet<NSString *> *_truncatedSessionGUIDs;
+    BOOL _clearedOnClose;
 }
 
 - (instancetype)init {
     self = [super initWithWindowNibName:@"iTermGlobalSearch"];
     if (self) {
         _state = [NSMutableDictionary dictionary];
+        _truncatedSessionGUIDs = [NSMutableSet set];
     }
     return self;
 }
@@ -75,11 +78,32 @@
     }];
 }
 
+- (void)clearResultsAndStopEngine {
+    [_engine stop];
+    _engine = nil;
+    // Invalidate _animationTimer AFTER stopping _engine so the stop callback's
+    // progress=1 update cannot leave a fade timer running on a closed window.
+    [_animationTimer invalidate];
+    _animationTimer = nil;
+    iTermSearchFieldCell *cell = [iTermSearchFieldCell castFrom:_searchField.cell];
+    [cell setFraction:0];
+    _results = nil;
+    [_truncatedSessionGUIDs removeAllObjects];
+    [_outlineView reloadData];
+    [_searchField setNeedsDisplay:YES];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     [self restoreAlternateScreensWithAnnouncement:YES];
+    [self clearResultsAndStopEngine];
+    _clearedOnClose = YES;
 }
 
 - (void)dealloc {
+    [_engine stop];
+    _engine = nil;
+    [_animationTimer invalidate];
+    _animationTimer = nil;
     [self restoreAlternateScreensWithAnnouncement:YES];
 }
 
@@ -119,16 +143,38 @@
     [_searchField setNeedsDisplay:YES];
 }
 
+- (void)syncTruncationForSessionGUID:(NSString *)guid {
+    if (!guid || !_results[guid].count) {
+        return;
+    }
+    if ([_engine didTruncateResultsForSessionGUID:guid] &&
+        ![_truncatedSessionGUIDs containsObject:guid]) {
+        [_truncatedSessionGUIDs addObject:guid];
+        [_outlineView reloadItem:guid reloadChildren:NO];
+    }
+}
+
+- (void)syncAllTruncatedSessions {
+    for (NSString *guid in [_results.allKeys copy]) {
+        [self syncTruncationForSessionGUID:guid];
+    }
+}
+
 - (void)addResults:(NSArray<id<iTermGlobalSearchResultProtocol>> *)results
         forSession:(PTYSession *)session
           progress:(double)progress {
     if (!session) {
-        // Finished searching.
+        // Finished searching. Update any sessions marked truncated immediately before stop
+        // (for example, when maxTotalResults was reached across multiple sessions).
+        [self syncAllTruncatedSessions];
         [self setFraction:1];
         return;
     }
     [self setFraction:progress];
     if (!results.count) {
+        // A zero-result callback can still signal truncation (for example, a one-past-limit check
+        // or a fold cursor reporting matches after the screen cursor already reached the per-session limit).
+        [self syncTruncationForSessionGUID:session.guid];
         return;
     }
     if (!_results) {
@@ -160,6 +206,7 @@
         [_outlineView expandItem:session.guid expandChildren:YES];
     }
     [_outlineView endUpdates];
+    [self syncTruncationForSessionGUID:session.guid];
     [_searchField setNeedsDisplay:YES];
 }
 
@@ -264,6 +311,12 @@ static double EuclideanDistance(NSPoint p1, NSPoint p2) {
     DLog(@"Global search appearance set to %@", self.window.appearance.name);
     [self.window makeKeyAndOrderFront:nil];
     [_searchField.window makeFirstResponder:_searchField];
+    if (_clearedOnClose) {
+        _clearedOnClose = NO;
+        if (_searchField.stringValue.length > 0) {
+            [self search:nil];
+        }
+    }
 }
 
 - (IBAction)closeCurrentSession:(id)sender {
@@ -296,8 +349,11 @@ static double EuclideanDistance(NSPoint p1, NSPoint p2) {
 }
 
 - (IBAction)search:(id)sender {
+    _clearedOnClose = NO;
     [_engine stop];
+    _engine = nil;
     _results = [NSMutableDictionary dictionary];
+    [_truncatedSessionGUIDs removeAllObjects];
     [self setFraction:0];
     [_outlineView reloadData];
     if (_searchField.stringValue.length == 0) {
@@ -392,7 +448,22 @@ static double EuclideanDistance(NSPoint p1, NSPoint p2) {
             textField.frame = view.bounds;
             textField.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
         }
-        view.textField.stringValue = [[[[iTermController sharedInstance] anySessionWithGUID:guid] name] removingHTMLFromTabTitleIfNeeded] ?: @"Session";
+        NSString *sessionName = [[[[iTermController sharedInstance] anySessionWithGUID:guid] name] removingHTMLFromTabTitleIfNeeded] ?: @"Session";
+        if ([_truncatedSessionGUIDs containsObject:guid]) {
+            NSUInteger matchCount = 0;
+            for (id<iTermGlobalSearchResultProtocol> entry in _results[guid]) {
+                if ([entry isKindOfClass:[iTermGlobalSearchFoldGroup class]]) {
+                    matchCount += ((iTermGlobalSearchFoldGroup *)entry).results.count;
+                } else {
+                    matchCount += 1;
+                }
+            }
+            view.textField.stringValue = [NSString stringWithFormat:@"%@ (showing first %lu matches)",
+                                          sessionName,
+                                          (unsigned long)matchCount];
+        } else {
+            view.textField.stringValue = sessionName;
+        }
         return view;
     }
 
