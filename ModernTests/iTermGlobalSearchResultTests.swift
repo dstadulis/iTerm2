@@ -916,4 +916,140 @@ final class iTermGlobalSearchResultTests: XCTestCase {
         reveal(result)
         XCTAssertEqual(hulls.rects, [])
     }
+
+    // MARK: - Global Search Lifecycle & Result Bounding Regressions
+
+    /// Closing the Find Globally panel must release retained search results, outline rows,
+    /// and ResilientCoordinates rather than keeping them registered against live sessions
+    /// indefinitely.
+    func testClosingGlobalSearchWindowReleasesResultsAndCoordinates() throws {
+        let controllerClass = try XCTUnwrap(
+            NSClassFromString("iTermGlobalSearchWindowController") as? NSWindowController.Type
+        )
+        let controller = controllerClass.init()
+        let panelWindow = try XCTUnwrap(controller.window)
+        panelWindow.orderOut(nil)
+        defer {
+            panelWindow.orderOut(nil)
+            controller.close()
+        }
+
+        typealias AddResultsIMP = @convention(c) (AnyObject, Selector, NSArray, PTYSession?, Double) -> Void
+        let addSel = NSSelectorFromString("addResults:forSession:progress:")
+        let addImp = try XCTUnwrap(class_getMethodImplementation(controllerClass, addSel))
+        let addResults = unsafeBitCast(addImp, to: AddResultsIMP.self)
+
+        typealias CountIMP = @convention(c) (AnyObject, Selector, AnyObject?) -> Int
+        let countSel = NSSelectorFromString("focusReportingSearchFieldNumberOfResults:")
+        let countImp = try XCTUnwrap(class_getMethodImplementation(controllerClass, countSel))
+        let numberOfResults = unsafeBitCast(countImp, to: CountIMP.self)
+
+        weak var weakResult: iTermGlobalSearchResult?
+        weak var weakStart: ResilientCoordinate?
+        weak var weakEnd: ResilientCoordinate?
+
+        try autoreleasepool {
+            let start = try coordinate(0, 10)
+            let end = try coordinate(5, 10)
+            let result = try makeResult(start: start, end: end)
+            result.snippet = NSAttributedString(string: "line 10")
+            weakResult = result
+            weakStart = start
+            weakEnd = end
+
+            addResults(controller, addSel, [result] as NSArray, session, 0.5)
+            addResults(controller, addSel, [] as NSArray, nil, 1.0)
+        }
+
+        XCTAssertEqual(numberOfResults(controller, countSel, nil), 1, "Precondition: 1 result loaded")
+        XCTAssertNotNil(weakResult, "Precondition: result retained while window open")
+        XCTAssertNotNil(weakStart, "Precondition: resilientStart retained while window open")
+        XCTAssertNotNil(weakEnd, "Precondition: resilientEnd retained while window open")
+
+        autoreleasepool {
+            let closeNote = Notification(name: NSWindow.willCloseNotification, object: panelWindow)
+            _ = controller.perform(NSSelectorFromString("windowWillClose:"), with: closeNote)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        XCTAssertEqual(numberOfResults(controller, countSel, nil), 0,
+                       "Closing Find Globally must clear retained results count")
+        XCTAssertNil(weakResult,
+                     "Closing Find Globally must release retained iTermGlobalSearchResult instances")
+        XCTAssertNil(weakStart,
+                     "Closing Find Globally must release retained ResilientCoordinate start instances")
+        XCTAssertNil(weakEnd,
+                     "Closing Find Globally must release retained ResilientCoordinate end instances")
+    }
+
+    /// A broad Global Search query against a high-match session must bound accumulated
+    /// per-session results rather than creating unbounded results and ResilientCoordinates.
+    func testGlobalSearchEngineCapsPerSessionResults() throws {
+        let largeSession = try XCTUnwrap(RecordingSession(synthetic: false))
+        let largeScreen = largeSession.screen
+        largeScreen.delegate = largeSession
+        largeScreen.performBlock(joinedThreads: { _, mutableState, _ in
+            mutableState.terminalEnabled = true
+            mutableState.terminal?.termType = "xterm"
+            largeScreen.destructivelySetScreenWidth(80, height: 24, mutableState: mutableState)
+            mutableState.maxScrollbackLines = 3000
+            for i in 0..<1500 {
+                mutableState.appendString(atCursor: "needle line \(i)")
+                mutableState.appendCarriageReturnLineFeed()
+            }
+        })
+
+        let engineClass: AnyClass = try XCTUnwrap(NSClassFromString("iTermGlobalSearchEngine"))
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithQuery:sessions:mode:handler:")
+
+        typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitEngineIMP = @convention(c) (
+            Unmanaged<AnyObject>,
+            Selector,
+            NSString,
+            NSArray,
+            iTermFindMode,
+            @escaping @convention(block) (PTYSession?, NSArray?, Double) -> Void
+        ) -> Unmanaged<AnyObject>
+
+        let allocImp = try XCTUnwrap(class_getMethodImplementation(object_getClass(engineClass), allocSel))
+        let allocFn = unsafeBitCast(allocImp, to: AllocIMP.self)
+        let initImp = try XCTUnwrap(class_getMethodImplementation(engineClass, initSel))
+        let initFn = unsafeBitCast(initImp, to: InitEngineIMP.self)
+
+        var totalMatches = 0
+        var finished = false
+        let handler: @convention(block) (PTYSession?, NSArray?, Double) -> Void = { sess, results, _ in
+            if sess == nil {
+                finished = true
+                return
+            }
+            if let results {
+                totalMatches += results.count
+            }
+        }
+
+        let engine: AnyObject = initFn(
+            allocFn(engineClass, allocSel),
+            initSel,
+            "needle" as NSString,
+            [largeSession] as NSArray,
+            .caseInsensitiveSubstring,
+            handler
+        ).takeRetainedValue()
+        defer {
+            _ = engine.perform(NSSelectorFromString("stop"))
+        }
+
+        let deadline = Date(timeIntervalSinceNow: 10.0)
+        while !finished && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+
+        XCTAssertTrue(finished, "Global search engine should finish within timeout")
+        XCTAssertGreaterThan(totalMatches, 0, "Precondition: query must find matches")
+        XCTAssertLessThanOrEqual(totalMatches, 1000,
+                                 "Global search must cap per-session results (got \(totalMatches) matches for 1500 matching lines)")
+    }
 }
